@@ -163,6 +163,15 @@ export const normalizeDriver = (driverName: string): string => {
   if (norm === "webdav" || norm === "webdavdriver") return "WebDav"
   if (norm === "wopan" || norm.includes("unicom") || norm.includes("woyun"))
     return "WoPan"
+  if (
+    norm === "mopan" ||
+    norm === "mobilecloud" ||
+    norm === "cmcc" ||
+    norm === "chinamobile" ||
+    norm.includes("mopan") ||
+    norm.includes("mobilecloud")
+  )
+    return "MoPan"
   if (norm === "quark" || norm === "quarkuc" || norm === "uc") return "Quark"
   if (
     [
@@ -532,6 +541,7 @@ adminRouter.get("/driver/names", (c) => {
       "ThunderExpert",
       "189Cloud",
       "WoPan",
+      "MoPan",
       "Lanzou",
       "WebDav",
       "S3",
@@ -2293,6 +2303,90 @@ const driverConfigs: Record<string, any> = {
       no_overwrite_upload: true,
     },
   },
+  MoPan: {
+    name: "MoPan",
+    default_mount_path: "/mopan",
+    common: COMMON_FIELDS,
+    additional: [
+      {
+        name: "phone",
+        type: "string",
+        default: "",
+        required: true,
+        help: "中国移动云盘手机号（密码登录或短信登录均需要）",
+      },
+      {
+        name: "password",
+        type: "string",
+        default: "",
+        required: false,
+        help: "中国移动云盘密码；使用短信验证码登录时可留空",
+      },
+      {
+        name: "sms_code",
+        type: "string",
+        default: "",
+        required: false,
+        help: '短信验证码登录：先填 "send" 触发发送验证码，再把收到的验证码填回此字段',
+      },
+      {
+        name: "cloud_id",
+        type: "string",
+        default: "",
+        required: false,
+        help: "可选家庭/共享云 ID，留空使用个人云",
+      },
+      {
+        name: "root_folder_id",
+        type: "string",
+        default: "",
+        required: false,
+      },
+      {
+        name: "upload_thread",
+        type: "string",
+        default: "3",
+        required: false,
+      },
+      {
+        name: "order_by",
+        type: "string",
+        default: "filename",
+        required: false,
+      },
+      {
+        name: "order_direction",
+        type: "select",
+        options: "asc,desc",
+        default: "asc",
+        required: false,
+      },
+      {
+        name: "device_info",
+        type: "text",
+        default: "",
+        required: false,
+        help: "可选设备信息 JSON；登录成功后会自动持久化",
+      },
+      {
+        name: "token",
+        type: "text",
+        default: "",
+        required: false,
+        help: "可选 Bearer token；登录成功后会自动持久化",
+      },
+    ],
+    config: {
+      name: "MoPan",
+      local_sort: true,
+      only_local: false,
+      only_proxy: false,
+      no_cache: false,
+      no_upload: false,
+      need_ms: false,
+      default_root: "",
+    },
+  },
   "Cloudflare R2": {
     name: "Cloudflare R2",
     default_mount_path: "/r2",
@@ -3453,6 +3547,13 @@ const driverConfigs: Record<string, any> = {
         type: "text",
         default: "",
         required: true,
+      },
+      {
+        name: "user_domain_id",
+        type: "string",
+        default: "",
+        required: false,
+        help: "Optional ud_id from mail.10086.cn; used by the PC refreshToken API to renew authorization automatically before expiry.",
       },
       {
         name: "root_folder_id",

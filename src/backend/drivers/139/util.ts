@@ -9,8 +9,24 @@ import {
   PersonalListResp,
   PersonalDownloadResp,
   PersonalFileItem,
+  PersonalUploadResp,
+  PersonalUploadUrlResp,
+  PersonalBatchTaskResp,
   Yun139TokenRefreshResp,
 } from "./types"
+
+/** 旧版 token 刷新接口（Go 主项目 drivers/139 仍在用）：只需要当前 token 与账号，不要求 user_domain_id。 */
+const YUN139_LEGACY_REFRESH_URL =
+  "https://aas.caiyun.feixin.10086.cn/tellin/authTokenRefresh.do"
+
+/** 旧接口失败或刚刷新后至少间隔这么久再试，避免每次文件操作都打一次刷新接口。 */
+const YUN139_LEGACY_REFRESH_COOLDOWN_MS = 30 * 60 * 1000
+
+/** 读取旧版刷新接口 XML 响应中第一个同名标签的文本。 */
+function readXmlTag(xml: string, tag: string): string {
+  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "i").exec(xml)
+  return m ? m[1].trim() : ""
+}
 
 export function encodeURIComponentCustom(str: string): string {
   let r = encodeURIComponent(str)
@@ -109,6 +125,7 @@ export class Yun139ApiClient {
   public familyHost = YUN139_DEFAULT_HOST
   public groupHost = YUN139_DEFAULT_HOST
   public account = ""
+  private legacyRefreshNextAttemptAt = 0
   private onAuthorizationRefresh?: (authorization: string) => Promise<void>
 
   constructor(
@@ -409,12 +426,39 @@ export class Yun139ApiClient {
     if (expiresAt - Date.now() > refreshWindowMs) return
 
     const userDomainId = (this.addition.user_domain_id || "").trim()
-    if (!userDomainId) {
-      throw new Error(
-        "139 Cloud token is near expiry; configure user_domain_id to use the PC refreshToken API",
-      )
+    if (userDomainId) {
+      try {
+        await this.refreshWithPcApi(auth, pieces, userDomainId)
+        return
+      } catch (e) {
+        // PC 接口失败时尝试旧版刷新接口；两者都失败才抛出，避免误判为配置错误。
+        console.warn("[139] PC token refresh failed, trying legacy API:", e)
+      }
     }
 
+    // user_domain_id 只是 PC refreshToken 接口的必填项，不是自动续期的前提。
+    // 留空或 PC 接口失败时走旧版刷新接口（只需当前 token 与账号）。
+    if (Date.now() < this.legacyRefreshNextAttemptAt) return
+    try {
+      const newToken = await this.refreshWithLegacyApi(token, expiresAt)
+      await this.applyRefreshedAuthorization(pieces, newToken)
+      this.legacyRefreshNextAttemptAt =
+        Date.now() + YUN139_LEGACY_REFRESH_COOLDOWN_MS
+    } catch (e) {
+      this.legacyRefreshNextAttemptAt =
+        Date.now() + YUN139_LEGACY_REFRESH_COOLDOWN_MS
+      console.debug(
+        "[139] automatic token refresh skipped:",
+        e instanceof Error ? e.message : String(e),
+      )
+    }
+  }
+
+  private async refreshWithPcApi(
+    auth: string,
+    pieces: string[],
+    userDomainId: string,
+  ): Promise<void> {
     const authHeader = `Basic ${auth}`
 
     // Match the minimal header set from the successful PowerShell request.
@@ -461,8 +505,20 @@ export class Yun139ApiClient {
         `139 Cloud PC token refresh failed: code=${result.code || "unknown"}, message=${result.message || "empty token"}`,
       )
     }
-    const newExpiresAt = Number(newToken.split("|")[3])
-    if (!Number.isFinite(newExpiresAt) || newExpiresAt <= Date.now()) {
+    await this.applyRefreshedAuthorization(pieces, newToken)
+  }
+
+  private tokenExpiresAt(token: string): number {
+    const expiresAt = Number(token.split("|")[3])
+    return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0
+  }
+
+  private async applyRefreshedAuthorization(
+    pieces: string[],
+    newToken: string,
+  ): Promise<void> {
+    const newExpiresAt = this.tokenExpiresAt(newToken)
+    if (newExpiresAt <= Date.now()) {
       throw new Error(
         "139 Cloud PC refresh returned a token without a valid future expiry",
       )
@@ -472,6 +528,52 @@ export class Yun139ApiClient {
       CryptoJS.enc.Utf8.parse(`${pieces[0]}:${this.account}:${newToken}`),
     )
     await this.onAuthorizationRefresh?.(this.addition.authorization)
+  }
+
+  private async refreshWithLegacyApi(
+    token: string,
+    currentExpiresAt: number,
+  ): Promise<string> {
+    const body =
+      `<root><token>${token}</token><account>${this.account}</account>` +
+      "<clienttype>656</clienttype></root>"
+
+    const response = await fetch(YUN139_LEGACY_REFRESH_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/xml;charset=UTF-8",
+        Referer: "https://yun.139.com/",
+      },
+      body,
+    })
+
+    const text = await response.text()
+    if (!response.ok) {
+      throw new Error(
+        `139 Cloud legacy token refresh failed (${response.status}): ${text}`,
+      )
+    }
+
+    const code = readXmlTag(text, "return")
+    if (code !== "0") {
+      throw new Error(
+        `139 Cloud legacy token refresh failed: return=${code || "unknown"}, ` +
+          `desc=${readXmlTag(text, "desc") || "empty"}`,
+      )
+    }
+
+    for (const candidate of [
+      readXmlTag(text, "token"),
+      readXmlTag(text, "accessToken"),
+    ]) {
+      if (this.tokenExpiresAt(candidate) > Math.max(currentExpiresAt, Date.now())) {
+        return candidate
+      }
+    }
+
+    throw new Error(
+      "139 Cloud legacy refresh returned no token with a valid future expiry",
+    )
   }
 
   async init(): Promise<void> {
@@ -790,5 +892,130 @@ export class Yun139ApiClient {
     } catch {
       return {}
     }
+  }
+
+  /**
+   * 新版个人云分片上传：对齐 OpenList Go drivers/139：
+   * /file/create -> /file/getUploadUrl（每批最多 100 片）-> PUT -> /file/complete。
+   * contentHash 使用 SHA-256 大写十六进制，支持秒传（exist/rapidUpload）。
+   */
+  async uploadFile(
+    parentFileId: string,
+    name: string,
+    content: Uint8Array,
+    contentHash: string,
+  ): Promise<void> {
+    if (!this.isPersonalNew()) {
+      throw new Error(
+        "[139] upload is only implemented for personal_new accounts; legacy/family/group share storage is read-only in this Worker",
+      )
+    }
+    const size = content.byteLength
+    const partSize = 100 * 1024 * 1024
+    const partCount = Math.max(1, Math.ceil(size / partSize))
+    const partInfos = Array.from({ length: partCount }, (_, i) => ({
+      partNumber: i + 1,
+      partSize: Math.min(partSize, size - i * partSize),
+      parallelHashCtx: { partOffset: i * partSize },
+    }))
+
+    const created = await this.request<PersonalUploadResp>("/file/create", {
+      contentHash,
+      contentHashAlgorithm: "SHA256",
+      contentType: "application/octet-stream",
+      parallelUpload: false,
+      partInfos: partInfos.slice(0, 100),
+      size,
+      parentFileId: parentFileId || this.addition.root_folder_id || "/",
+      name,
+      type: "file",
+      fileRenameMode: "auto_rename",
+    })
+    if (created.data?.exist || created.data?.rapidUpload) return
+
+    const fileId = created.data?.fileId
+    const uploadId = created.data?.uploadId
+    if (!fileId || !uploadId) {
+      throw new Error("[139] upload create did not return fileId/uploadId")
+    }
+
+    const uploadParts = async (from: number, to: number): Promise<void> => {
+      if (to <= from) return
+      let urls = created.data?.partInfos || []
+      if (from > 0) {
+        const batch = partInfos.slice(from, to)
+        const res = await this.request<PersonalUploadUrlResp>(
+          "/file/getUploadUrl",
+          {
+            fileId,
+            uploadId,
+            partInfos: batch,
+            commonAccountInfo: {
+              account: this.account,
+              accountType: 1,
+            },
+          },
+        )
+        urls = res.data?.partInfos || []
+      }
+      const byNumber = new Map(urls.map((p) => [p.partNumber, p.uploadUrl]))
+      for (let i = from; i < to; i++) {
+        const part = partInfos[i]
+        const url = byNumber.get(part.partNumber)
+        if (!url) {
+          throw new Error(
+            `[139] upload url missing for part ${part.partNumber}`,
+          )
+        }
+        const start = part.parallelHashCtx.partOffset
+        const chunk = new Uint8Array(
+          content.subarray(start, start + part.partSize),
+        )
+        const res = await fetch(url, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            Origin: "https://yun.139.com",
+            Referer: "https://yun.139.com/",
+          },
+          body: chunk.buffer as ArrayBuffer,
+        })
+        if (!res.ok) {
+          throw new Error(
+            `[139] upload part ${part.partNumber} failed: HTTP ${res.status}`,
+          )
+        }
+      }
+    }
+
+    for (let i = 0; i < partInfos.length; i += 100) {
+      await uploadParts(i, Math.min(i + 100, partInfos.length))
+    }
+
+    await this.request("/file/complete", {
+      contentHash,
+      contentHashAlgorithm: "SHA256",
+      fileId,
+      uploadId,
+    })
+  }
+
+  /** 新版个人云批量移动/复制（异步任务，接口提交成功即视为接受）。 */
+  async batchMoveOrCopy(
+    fileIds: string[],
+    toParentFileId: string,
+    operation: "move" | "copy",
+  ): Promise<void> {
+    if (!this.isPersonalNew()) {
+      throw new Error(
+        `[139] ${operation} is only implemented for personal_new accounts in this Worker`,
+      )
+    }
+    if (fileIds.length === 0) return
+    const pathname = operation === "move" ? "/file/batchMove" : "/file/batchCopy"
+    await this.request<PersonalBatchTaskResp>(pathname, {
+      fileIds,
+      toParentFileId: toParentFileId || "/",
+    })
   }
 }
