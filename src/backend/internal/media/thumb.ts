@@ -96,14 +96,19 @@ export function resolveCoverUrl(
   cover: string,
   origin: string,
   proxyExternal = true,
+  version = "",
 ): string {
   if (!cover) return ""
   if (cover.startsWith("thumb:")) {
+    // thumb: 后的 hash 就是图片内容 SHA-256，本身已内容寻址，换图必换 URL。
     const hash = cover.slice("thumb:".length)
     return `${origin}/api/public/media/thumb?path=${encodeURIComponent(hash)}`
   }
   if (proxyExternal && /^https?:\/\//i.test(cover)) {
-    return `${origin}/api/public/media/proxy?url=${encodeURIComponent(cover)}`
+    const base = `${origin}/api/public/media/proxy?url=${encodeURIComponent(cover)}`
+    // 外链封面 URL 可能复用（同路径换图），代理响应又缓存 7 天；
+    // 带上条目的 updated_at 作为版本号，换封面后 URL 随之变化。
+    return version ? `${base}&v=${encodeURIComponent(version)}` : base
   }
   return cover
 }

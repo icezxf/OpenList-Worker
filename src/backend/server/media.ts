@@ -110,7 +110,7 @@ const pathPrefixOf = (user: any) => {
 /** 对外输出：cover 的 thumb: 标记转成可访问 URL */
 export const serializeItem = (item: MediaItem, origin: string) => ({
   ...item,
-  cover: resolveCoverUrl(item.cover || "", origin),
+  cover: resolveCoverUrl(item.cover || "", origin, true, item.updated_at || ""),
 })
 
 export async function canAccessItem(env: any, user: any, item: MediaItem) {
@@ -296,7 +296,7 @@ mediaRouter.get("/albums", async (c) => {
       row = {
         album_name: album,
         album_artist: artist,
-        cover: resolveCoverUrl(item.cover || "", originOf(c)),
+        cover: resolveCoverUrl(item.cover || "", originOf(c), true, item.updated_at || ""),
         release_date: item.release_date,
         genre: item.genre,
         track_count: 0,
@@ -307,7 +307,7 @@ mediaRouter.get("/albums", async (c) => {
     row.track_count += 1
     row.duration += item.duration || 0
     if (!row.cover && item.cover) {
-      row.cover = resolveCoverUrl(item.cover, originOf(c))
+      row.cover = resolveCoverUrl(item.cover, originOf(c), true, item.updated_at || "")
     }
   }
   const page = Math.max(1, Number(c.req.query("page") || 1))
@@ -776,7 +776,7 @@ mediaAdminRouter.get("/albums", async (c) => {
       row = {
         album_name: album,
         album_artist: artist,
-        cover: resolveCoverUrl(item.cover || "", originOf(c)),
+        cover: resolveCoverUrl(item.cover || "", originOf(c), true, item.updated_at || ""),
         release_date: item.release_date,
         genre: item.genre,
         track_count: 0,
@@ -787,7 +787,7 @@ mediaAdminRouter.get("/albums", async (c) => {
     row.track_count += 1
     row.duration += item.duration || 0
     if (!row.cover && item.cover) {
-      row.cover = resolveCoverUrl(item.cover, originOf(c))
+      row.cover = resolveCoverUrl(item.cover, originOf(c), true, item.updated_at || "")
     }
   }
   const all = Array.from(map.values()).sort((a, b) =>

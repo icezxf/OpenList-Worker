@@ -1342,9 +1342,11 @@ async function serveCover(c: any, cover: string) {
   if (/^https?:\/\//i.test(cover)) {
     const settings = await getSettingsMap(c.env)
     if (settingBool(settings, "media_proxy_cover", false)) {
-      return c.redirect(
-        `${origin}/api/public/media/proxy?url=${encodeURIComponent(cover)}`,
-      )
+      // 客户端带 tag（Emby 用 imageTag 生成）时把它带进代理 URL，
+      // 否则同一外链封面在换图后会命中代理端点 7 天的旧缓存。
+      const tag = c.req.query("tag") || c.req.query("v") || ""
+      const proxyUrl = `${origin}/api/public/media/proxy?url=${encodeURIComponent(cover)}`
+      return c.redirect(tag ? `${proxyUrl}&v=${encodeURIComponent(tag)}` : proxyUrl)
     }
     return c.redirect(cover)
   }
