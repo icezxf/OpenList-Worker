@@ -143,3 +143,33 @@ export interface PersonalDownloadResp {
     cdnSwitch?: boolean
   }
 }
+
+export interface PersonalUploadPartInfo {
+  partNumber: number
+  uploadUrl: string
+}
+
+export interface PersonalUploadResp {
+  code?: string
+  message?: string
+  success: boolean
+  data?: {
+    fileId?: string
+    fileName?: string
+    uploadId?: string
+    partInfos?: PersonalUploadPartInfo[]
+    exist?: boolean
+    rapidUpload?: boolean
+  }
+}
+
+export interface PersonalUploadUrlResp extends PersonalUploadResp {}
+
+export interface PersonalBatchTaskResp {
+  code?: string
+  message?: string
+  success: boolean
+  data?: {
+    taskId?: string
+  }
+}

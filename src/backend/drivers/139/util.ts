@@ -15,6 +15,9 @@ import {
   PersonalListResp,
   PersonalDownloadResp,
   PersonalFileItem,
+  PersonalUploadResp,
+  PersonalUploadUrlResp,
+  PersonalBatchTaskResp,
   Yun139TokenRefreshResp,
 } from "./types"
 
@@ -989,5 +992,130 @@ export class Yun139ApiClient {
     } catch {
       return {}
     }
+  }
+
+  /**
+   * 新版个人云分片上传：对齐 OpenList Go drivers/139：
+   * /file/create -> /file/getUploadUrl（每批最多 100 片）-> PUT -> /file/complete。
+   * contentHash 使用 SHA-256 大写十六进制，支持秒传（exist/rapidUpload）。
+   */
+  async uploadFile(
+    parentFileId: string,
+    name: string,
+    content: Uint8Array,
+    contentHash: string,
+  ): Promise<void> {
+    if (!this.isPersonalNew()) {
+      throw new Error(
+        "[139] upload is only implemented for personal_new accounts; legacy/family/group share storage is read-only in this Worker",
+      )
+    }
+    const size = content.byteLength
+    const partSize = 100 * 1024 * 1024
+    const partCount = Math.max(1, Math.ceil(size / partSize))
+    const partInfos = Array.from({ length: partCount }, (_, i) => ({
+      partNumber: i + 1,
+      partSize: Math.min(partSize, size - i * partSize),
+      parallelHashCtx: { partOffset: i * partSize },
+    }))
+
+    const created = await this.request<PersonalUploadResp>("/file/create", {
+      contentHash,
+      contentHashAlgorithm: "SHA256",
+      contentType: "application/octet-stream",
+      parallelUpload: false,
+      partInfos: partInfos.slice(0, 100),
+      size,
+      parentFileId: parentFileId || this.addition.root_folder_id || "/",
+      name,
+      type: "file",
+      fileRenameMode: "auto_rename",
+    })
+    if (created.data?.exist || created.data?.rapidUpload) return
+
+    const fileId = created.data?.fileId
+    const uploadId = created.data?.uploadId
+    if (!fileId || !uploadId) {
+      throw new Error("[139] upload create did not return fileId/uploadId")
+    }
+
+    const uploadParts = async (from: number, to: number): Promise<void> => {
+      if (to <= from) return
+      let urls = created.data?.partInfos || []
+      if (from > 0) {
+        const batch = partInfos.slice(from, to)
+        const res = await this.request<PersonalUploadUrlResp>(
+          "/file/getUploadUrl",
+          {
+            fileId,
+            uploadId,
+            partInfos: batch,
+            commonAccountInfo: {
+              account: this.account,
+              accountType: 1,
+            },
+          },
+        )
+        urls = res.data?.partInfos || []
+      }
+      const byNumber = new Map(urls.map((p) => [p.partNumber, p.uploadUrl]))
+      for (let i = from; i < to; i++) {
+        const part = partInfos[i]
+        const url = byNumber.get(part.partNumber)
+        if (!url) {
+          throw new Error(
+            `[139] upload url missing for part ${part.partNumber}`,
+          )
+        }
+        const start = part.parallelHashCtx.partOffset
+        const chunk = new Uint8Array(
+          content.subarray(start, start + part.partSize),
+        )
+        const res = await fetch(url, {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            Origin: "https://yun.139.com",
+            Referer: "https://yun.139.com/",
+          },
+          body: chunk.buffer as ArrayBuffer,
+        })
+        if (!res.ok) {
+          throw new Error(
+            `[139] upload part ${part.partNumber} failed: HTTP ${res.status}`,
+          )
+        }
+      }
+    }
+
+    for (let i = 0; i < partInfos.length; i += 100) {
+      await uploadParts(i, Math.min(i + 100, partInfos.length))
+    }
+
+    await this.request("/file/complete", {
+      contentHash,
+      contentHashAlgorithm: "SHA256",
+      fileId,
+      uploadId,
+    })
+  }
+
+  /** 新版个人云批量移动/复制（异步任务，接口提交成功即视为接受）。 */
+  async batchMoveOrCopy(
+    fileIds: string[],
+    toParentFileId: string,
+    operation: "move" | "copy",
+  ): Promise<void> {
+    if (!this.isPersonalNew()) {
+      throw new Error(
+        `[139] ${operation} is only implemented for personal_new accounts in this Worker`,
+      )
+    }
+    if (fileIds.length === 0) return
+    const pathname = operation === "move" ? "/file/batchMove" : "/file/batchCopy"
+    await this.request<PersonalBatchTaskResp>(pathname, {
+      fileIds,
+      toParentFileId: toParentFileId || "/",
+    })
   }
 }

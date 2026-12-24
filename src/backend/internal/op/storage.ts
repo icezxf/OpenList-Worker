@@ -1330,7 +1330,9 @@ export async function getDriver(
     const cached = driverCache.get(cacheKey)
     if (cached) return cached
 
-    return getOrCreateDriver(driverInitCache, cacheKey, async () => {
+    // 必须 await：否则 try/finally 会在 promise settle 前就删掉
+    // deferredTokenPersistence，驱动 init 期间回写的登录态会被当成非延迟持久化。
+    return await getOrCreateDriver(driverInitCache, cacheKey, async () => {
       const ready = driverCache.get(cacheKey)
       if (ready) return ready
       const driver = await createDriver(driverName, storageConfig)

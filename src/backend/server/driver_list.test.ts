@@ -84,6 +84,29 @@ test("driver/list 包含 GitHub Releases 与 CNB Releases", async () => {
   ]) {
     assert.ok(cnbFields.includes(field), `CNB Releases 缺少字段 ${field}`)
   }
+
+  const yun139 = body.data["139Yun"]
+  assert.ok(yun139, "139Yun 必须出现在驱动列表中")
+  for (const field of [
+    "user_domain_id",
+    "username",
+    "password",
+    "sms_code",
+    "mail_cookies",
+  ]) {
+    assert.ok(
+      yun139.additional.some((f: any) => f.name === field),
+      `139Yun 缺少 ${field} 字段`,
+    )
+  }
+
+  const mopan = body.data["MoPan"]
+  assert.ok(mopan, "MoPan（中国移动云盘）必须出现在驱动列表中")
+  assert.equal(mopan.default_mount_path, "/mopan")
+  assert.ok(
+    mopan.additional.some((f: any) => f.name === "phone"),
+    "MoPan 缺少手机号字段",
+  )
 })
 
 test("driver/names 包含 GitHub Releases 与 CNB Releases", async () => {
@@ -97,6 +120,7 @@ test("driver/names 包含 GitHub Releases 与 CNB Releases", async () => {
   const body: any = await res.json()
   assert.ok(body.data.includes("GitHub Releases"))
   assert.ok(body.data.includes("CNB Releases"))
+  assert.ok(body.data.includes("MoPan"))
 })
 
 test("driver/info 支持精确名与 Go 风格名（GithubReleases/大小写）", async () => {

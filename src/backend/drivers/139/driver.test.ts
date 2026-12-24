@@ -852,3 +852,87 @@ test("Yun139 keeps using only the first candidate URL when the listing is plausi
     globalThis.fetch = originalFetch
   }
 })
+
+test("Yun139Driver put/move/copy call personal_new endpoints", async () => {
+  const addition: Yun139Addition = {
+    authorization: Buffer.from(
+      "pc:13800138000:token|1|RCS|99999999999999|opaque",
+    ).toString("base64"),
+    type: "personal_new",
+  }
+  const originalFetch = globalThis.fetch
+  const calls: Array<{ url: string; body: any }> = []
+  globalThis.fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit,
+  ) => {
+    const url = String(input)
+    const rawBody = init?.body
+    const body =
+      typeof rawBody === "string" && rawBody.startsWith("{")
+        ? JSON.parse(rawBody)
+        : undefined
+    calls.push({ url, body })
+    if (url.endsWith("/file/list")) {
+      const body = JSON.parse(String(init?.body || "{}"))
+      const parent = String(body.parentFileId || "")
+      const items =
+        parent === "/" || parent === ""
+          ? [
+              { fileId: "f_src", name: "a.txt", type: "file", size: 4 },
+              { fileId: "d_dst", name: "目标", type: "folder" },
+              { fileId: "d_backup", name: "备份", type: "folder" },
+            ]
+          : parent === "d_dst"
+            ? [{ fileId: "f_1", name: "a.txt", type: "file", size: 4 }]
+            : []
+      return new Response(
+        JSON.stringify({ success: true, code: "0000", data: { items } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (url.endsWith("/file/create")) {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          code: "0000",
+          data: {
+            fileId: "f_new",
+            uploadId: "u_1",
+            partInfos: [{ partNumber: 1, uploadUrl: "https://part.example/1" }],
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      )
+    }
+    if (url === "https://part.example/1") {
+      return new Response("", { status: 200 })
+    }
+    return new Response(
+      JSON.stringify({ success: true, code: "0000", data: {} }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    )
+  }) as typeof fetch
+
+  try {
+    const driver = new Yun139Driver(addition)
+    ;(driver as any).client.personalHost =
+      "https://personal-kd-njs.yun.139.com/hcy"
+
+    await driver.put("/目标/a.txt", "/目标/a.txt", new TextEncoder().encode("test"))
+    const createCall = calls.find((c) => c.url.endsWith("/file/create"))
+    assert.ok(createCall)
+    assert.equal(createCall.body.parentFileId, "d_dst")
+    assert.equal(createCall.body.contentHashAlgorithm, "SHA256")
+    assert.ok(calls.some((c) => c.url === "https://part.example/1"))
+    assert.ok(calls.some((c) => c.url.endsWith("/file/complete")))
+
+    await driver.move("/目标", "/备份", ["a.txt"], "/目标/a.txt", "/备份/a.txt")
+    assert.ok(calls.some((c) => c.url.endsWith("/file/batchMove")))
+
+    await driver.copy("/目标", "/备份", ["a.txt"], "/目标/a.txt", "/备份/a.txt")
+    assert.ok(calls.some((c) => c.url.endsWith("/file/batchCopy")))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})

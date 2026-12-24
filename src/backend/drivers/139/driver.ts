@@ -269,7 +269,7 @@ export class Yun139Driver implements StorageDriver {
     srcPhys: string,
     dstPhys: string,
   ): Promise<void> {
-    console.warn(`[139] move from ${srcPhys} to ${dstPhys}`)
+    await this.batchMoveOrCopy(srcPhys, dstPhys, "move")
   }
 
   async copy(
@@ -279,7 +279,30 @@ export class Yun139Driver implements StorageDriver {
     srcPhys: string,
     dstPhys: string,
   ): Promise<void> {
-    console.warn(`[139] copy from ${srcPhys} to ${dstPhys}`)
+    await this.batchMoveOrCopy(srcPhys, dstPhys, "copy")
+  }
+
+  private async batchMoveOrCopy(
+    srcPhys: string,
+    dstPhys: string,
+    operation: "move" | "copy",
+  ): Promise<void> {
+    // dstPhys 是目标项自身的完整路径（op/storage.ts 传的是 <dstDir>/<name>），
+    // 目标父目录是去掉最后一段后的部分。
+    const dstParentPath =
+      dstPhys.substring(0, dstPhys.lastIndexOf("/")) || "/"
+    const [srcItem, dstParentId] = await Promise.all([
+      this.get("", srcPhys),
+      this.resolveCatalogId(dstParentPath),
+    ])
+    if (!srcItem.sign) {
+      throw new Error(`[139] ${operation}: source item has no id: ${srcPhys}`)
+    }
+    await this.client.batchMoveOrCopy(
+      [srcItem.sign],
+      dstParentId,
+      operation,
+    )
   }
 
   async put(
@@ -287,7 +310,28 @@ export class Yun139Driver implements StorageDriver {
     physicalPath: string,
     content: Uint8Array,
   ): Promise<void> {
-    console.warn(`[139] put for ${physicalPath}`)
+    const clean = this.cleanPath(physicalPath)
+    const name = clean.split("/").filter(Boolean).pop()
+    if (!name) {
+      throw new Error("[139] upload: missing target file name")
+    }
+    const parentPath = clean.substring(0, clean.lastIndexOf("/")) || "/"
+    const parentId = await this.resolveCatalogId(parentPath)
+    // 139 新版个人云上传要求 SHA-256 内容哈希（秒传也依赖它）。
+    const view = new Uint8Array(
+      content.buffer,
+      content.byteOffset,
+      content.byteLength,
+    )
+    const hashBuffer = await crypto.subtle.digest(
+      "SHA-256",
+      new Uint8Array(view),
+    )
+    const contentHash = Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("")
+      .toUpperCase()
+    await this.client.uploadFile(parentId, name, content, contentHash)
   }
 
   async getDetails(): Promise<{ total_space?: number; used_space?: number }> {
