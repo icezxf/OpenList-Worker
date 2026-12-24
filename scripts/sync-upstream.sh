@@ -44,4 +44,4 @@ npm run test:all
 echo "[5/5] 推送 $MIRROR_BRANCH 与 $CUSTOM_BRANCH 到 origin..."
 git push origin "$MIRROR_BRANCH" "$CUSTOM_BRANCH"
 
-echo "echo "[完成] 当前分支：$(git branch --show-current)，提交：$(git rev-parse --short HEAD)"
+echo "[完成] 当前分支：$(git branch --show-current)，提交：$(git rev-parse --short HEAD)"
