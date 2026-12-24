@@ -106,6 +106,16 @@ async function listKeys(
     .filter((k: string) => k !== "")
 }
 
+/** 比较写入列值与数据库现有行；类型宽松等价（1 vs "1"、数字 vs 字符串）视为相同。 */
+function sqlValuesEqual(a: any, b: any): boolean {
+  const norm = (v: any) => {
+    if (v === null || v === undefined) return null
+    if (typeof v === "boolean") return v ? "1" : "0"
+    return String(v)
+  }
+  return norm(a) === norm(b)
+}
+
 export const sqlFormat: FormatAdapter = {
   name: "sql",
 
@@ -153,13 +163,50 @@ export const sqlFormat: FormatAdapter = {
       const entities: any[] = data?.[table] || []
       const keepKeys: string[] = []
 
+      // 读取现有行做 diff：只 UPSERT 真正变化的行。
+      // 旧实现对每张表的每一行无条件 UPSERT，一次配置保存（DB_FORMAT=sql）
+      // 会写 200+ 行；仅改一个 storage status 也按整库计费。
+      let existingRows: Map<string, any> | null = null
+      if (driver.query) {
+        try {
+          const rows = await driver.query(
+            `SELECT * FROM ${qn(table, env)}`,
+            [],
+            env,
+          )
+          existingRows = new Map<string, any>()
+          for (const row of rows || []) {
+            if (row && row[keyCol] !== undefined && row[keyCol] !== null) {
+              existingRows.set(String(row[keyCol]), row)
+            }
+          }
+        } catch {
+          existingRows = null
+        }
+      }
+
       for (const entity of entities) {
         const { columns, values } = entityToRow(table, entity)
-        const upsert = upsertSql(qn(table, env), columns, values, driver)
-        statements.push({ sql: upsert.sql, params: upsert.params })
-
         const pk = entity?.[keyCol]
         if (pk !== undefined && pk !== null) keepKeys.push(String(pk))
+
+        let changed = true
+        if (existingRows && pk !== undefined && pk !== null) {
+          const old = existingRows.get(String(pk))
+          if (old) {
+            changed = false
+            for (let i = 0; i < columns.length; i++) {
+              if (!sqlValuesEqual(old[columns[i]], values[i])) {
+                changed = true
+                break
+              }
+            }
+          }
+        }
+        if (!changed) continue
+
+        const upsert = upsertSql(qn(table, env), columns, values, driver)
+        statements.push({ sql: upsert.sql, params: upsert.params })
       }
 
       // 删除本端已移除的行（keys 为空则整表清空，与原语义一致）

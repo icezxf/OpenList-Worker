@@ -1516,7 +1516,7 @@ async function listItemsResolved(
         const st = (db.storages || []).find(
           (s: any) => s.id === resolved.storage?.id,
         )
-        if (st) {
+        if (st && st.status !== "work") {
           st.status = "work"
           await saveDb(db, requestContext?.env)
         }
@@ -1527,8 +1527,11 @@ async function listItemsResolved(
         const st = (db.storages || []).find(
           (s: any) => s.id === resolved.storage?.id,
         )
-        if (st) {
-          st.status = (e as any).statusHtml || e.message || String(e)
+        const nextStatus = (e as any).statusHtml || e.message || String(e)
+        // 状态没变就不要再写库：错误存储的每次请求都会走到这里，
+        // 旧逻辑每次整库保存，未登录/不可用的存储能把 D1 写额度打满。
+        if (st && st.status !== nextStatus) {
+          st.status = nextStatus
           await saveDb(db, requestContext?.env)
         }
       } catch (persistErr) {
