@@ -1,0 +1,80 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # 每天 UTC 20:30（北京时间 04:30）自动检查上游
+    - cron: "30 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout custom branch
+        uses: actions/checkout@v4
+        with:
+          ref: custom
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/OpenListTeam/OpenList-Worker.git
+          git fetch upstream main
+
+      - name: Update main mirror
+        run: |
+          git fetch origin main
+          # main 只允许快进到上游，禁止覆盖上游历史
+          git push origin refs/remotes/upstream/main:refs/heads/main
+
+      - name: Merge upstream into custom
+        id: merge
+        run: |
+          if git merge --no-edit upstream/main; then
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "::error::上游与 custom 分支存在冲突，已停止自动同步，请手动合并解决。"
+            exit 1
+          fi
+
+      - name: Setup pnpm
+        if: steps.merge.outputs.merged == 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.4
+
+      - name: Setup Node
+        if: steps.merge.outputs.merged == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        if: steps.merge.outputs.merged == 'true'
+        run: pnpm install --frozen-lockfile
+
+      - name: Type check and tests
+        if: steps.merge.outputs.merged == 'true'
+        run: |
+          pnpm run lint
+          pnpm run test:all
+
+      - name: Push custom
+        if: steps.merge.outputs.merged == 'true'
+        run: git push origin custom
