@@ -1,4 +1,10 @@
 import CryptoJS from "crypto-js"
+import { DOMParser } from "@xmldom/xmldom"
+import {
+  loginWithCredentials,
+  Yun139LoginResult,
+  Yun139SmsRequiredError,
+} from "./login"
 import {
   Yun139Addition,
   QueryRoutePolicyResp,
@@ -14,19 +20,6 @@ import {
   PersonalBatchTaskResp,
   Yun139TokenRefreshResp,
 } from "./types"
-
-/** 旧版 token 刷新接口（Go 主项目 drivers/139 仍在用）：只需要当前 token 与账号，不要求 user_domain_id。 */
-const YUN139_LEGACY_REFRESH_URL =
-  "https://aas.caiyun.feixin.10086.cn/tellin/authTokenRefresh.do"
-
-/** 旧接口失败或刚刷新后至少间隔这么久再试，避免每次文件操作都打一次刷新接口。 */
-const YUN139_LEGACY_REFRESH_COOLDOWN_MS = 30 * 60 * 1000
-
-/** 读取旧版刷新接口 XML 响应中第一个同名标签的文本。 */
-function readXmlTag(xml: string, tag: string): string {
-  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`, "i").exec(xml)
-  return m ? m[1].trim() : ""
-}
 
 export function encodeURIComponentCustom(str: string): string {
   let r = encodeURIComponent(str)
@@ -73,6 +66,26 @@ export function formatTime(d: Date): string {
 // 对齐 AlistGo/alist 官方 Go 驱动 ensurePersonalCloudHost 的做法：拿不到路由
 // host 就是硬失败，绝不允许静默回退到这个占位域名。
 const YUN139_DEFAULT_HOST = "https://yun.139.com"
+
+/**
+ * 旧版 token 刷新接口，主项目 Go 驱动仍在用：只需要当前 token 与账号，
+ * 不要求 user_domain_id。用于替代 PC refreshToken 接口不可用时的硬失败。
+ */
+const YUN139_LEGACY_REFRESH_URL =
+  "https://aas.caiyun.feixin.10086.cn/tellin/authTokenRefresh.do"
+
+/** 旧接口失败或刚刷新后，至少隔这么久再试，避免每次文件操作都请求一次。 */
+const YUN139_LEGACY_REFRESH_COOLDOWN_MS = 30 * 60 * 1000
+
+/** 读取旧版刷新接口 XML 响应中第一个同名标签的文本。 */
+function readXmlTag(xml: string, tag: string): string {
+  try {
+    const doc = new DOMParser().parseFromString(xml, "text/xml")
+    return (doc.getElementsByTagName(tag)[0]?.textContent || "").trim()
+  } catch {
+    return ""
+  }
+}
 
 /** 139 目录 id 的"根"写法：这些父 id 不做内容归属校验（根列表出现什么都不奇怪）。 */
 const ROOT_PARENT_IDS = new Set(["/", "0", "root", "cloud139_root"])
@@ -125,15 +138,18 @@ export class Yun139ApiClient {
   public familyHost = YUN139_DEFAULT_HOST
   public groupHost = YUN139_DEFAULT_HOST
   public account = ""
-  private legacyRefreshNextAttemptAt = 0
   private onAuthorizationRefresh?: (authorization: string) => Promise<void>
+  private onLoginStateChange?: (state: Yun139LoginResult) => Promise<void>
+  private legacyRefreshNextAttemptAt = 0
 
   constructor(
     addition: Yun139Addition,
     onAuthorizationRefresh?: (authorization: string) => Promise<void>,
+    onLoginStateChange?: (state: Yun139LoginResult) => Promise<void>,
   ) {
     this.addition = addition
     this.onAuthorizationRefresh = onAuthorizationRefresh
+    this.onLoginStateChange = onLoginStateChange
     this.extractAccount()
   }
 
@@ -418,9 +434,8 @@ export class Yun139ApiClient {
     if (pieces.length < 3) return
 
     const token = pieces.slice(2).join(":")
-    const tokenFields = token.split("|")
-    const expiresAt = Number(tokenFields[3])
-    if (!Number.isFinite(expiresAt) || expiresAt <= 0) return
+    const expiresAt = this.tokenExpiresAt(token)
+    if (expiresAt <= 0) return
 
     const refreshWindowMs = 15 * 24 * 60 * 60 * 1000
     if (expiresAt - Date.now() > refreshWindowMs) return
@@ -431,13 +446,14 @@ export class Yun139ApiClient {
         await this.refreshWithPcApi(auth, pieces, userDomainId)
         return
       } catch (e) {
-        // PC 接口失败时尝试旧版刷新接口；两者都失败才抛出，避免误判为配置错误。
-        console.warn("[139] PC token refresh failed, trying legacy API:", e)
+        if (await this.tryReLogin()) return
+        throw e
       }
     }
 
     // user_domain_id 只是 PC refreshToken 接口的必填项，不是自动续期的前提。
-    // 留空或 PC 接口失败时走旧版刷新接口（只需当前 token 与账号）。
+    // 留空时改走主项目仍在使用的旧版刷新接口（只需要当前 token）。旧接口
+    // 失败也静默保留现有 token：不再因为“即将过期”打断初始化或刷告警。
     if (Date.now() < this.legacyRefreshNextAttemptAt) return
     try {
       const newToken = await this.refreshWithLegacyApi(token, expiresAt)
@@ -447,11 +463,71 @@ export class Yun139ApiClient {
     } catch (e) {
       this.legacyRefreshNextAttemptAt =
         Date.now() + YUN139_LEGACY_REFRESH_COOLDOWN_MS
+      if (await this.tryReLogin()) return
       console.debug(
         "[139] automatic token refresh skipped:",
         e instanceof Error ? e.message : String(e),
       )
     }
+  }
+
+  /**
+   * 对齐 Go 的 loginAfterAuthorizationFailure：刷新失败时，如果配置里还有
+   * 邮箱 Cookie 或用户名/密码，就重新登录一次并保存新的 authorization 与
+   * user_domain_id；没有可用凭证时返回 false，由调用方保持原有降级行为。
+   */
+  private async tryReLogin(): Promise<boolean> {
+    const hasUsername = (this.addition.username || "").trim() !== ""
+    const hasPassword = (this.addition.password || "") !== ""
+    // 对齐 Go 的 loginAfterAuthorizationFailure：刷新失败时只走密码登录回退，
+    // 不重新尝试 Cookie 快速登录；mail_cookies 仅作为密码登录的设备上下文。
+    if (!hasUsername || !hasPassword) return false
+    try {
+      const result = await loginWithCredentials(this.addition, fetch, {
+        ignoreAuthorization: true,
+        skipFastLogin: true,
+      })
+      this.addition.authorization = result.authorization
+      this.addition.user_domain_id = result.userDomainId
+      this.addition.mail_cookies = result.mailCookies
+      this.addition.sms_code = ""
+      this.account = result.account || this.account
+      await this.onLoginStateChange?.(result)
+      return true
+    } catch (e) {
+      if (e instanceof Yun139SmsRequiredError) {
+        this.addition.mail_cookies = e.mailCookies
+        await this.onLoginStateChange?.({
+          authorization: "",
+          account: this.account,
+          userDomainId: (this.addition.user_domain_id || "").trim(),
+          mailCookies: e.mailCookies,
+          smsCode: (this.addition.sms_code || "").trim(),
+        })
+        throw e
+      }
+      console.debug(
+        "[139] re-login after refresh failure skipped:",
+        e instanceof Error ? e.message : String(e),
+      )
+      return false
+    }
+  }
+
+  /** 从 `<token>|...|<expiresAt>|...` 中读取毫秒时间戳，非法时返回 0。 */
+  private tokenExpiresAt(token: string): number {
+    const expiresAt = Number(token.split("|")[3])
+    return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0
+  }
+
+  private async applyRefreshedAuthorization(
+    pieces: string[],
+    newToken: string,
+  ): Promise<void> {
+    this.addition.authorization = CryptoJS.enc.Base64.stringify(
+      CryptoJS.enc.Utf8.parse(`${pieces[0]}:${this.account}:${newToken}`),
+    )
+    await this.onAuthorizationRefresh?.(this.addition.authorization)
   }
 
   private async refreshWithPcApi(
@@ -505,31 +581,20 @@ export class Yun139ApiClient {
         `139 Cloud PC token refresh failed: code=${result.code || "unknown"}, message=${result.message || "empty token"}`,
       )
     }
-    await this.applyRefreshedAuthorization(pieces, newToken)
-  }
-
-  private tokenExpiresAt(token: string): number {
-    const expiresAt = Number(token.split("|")[3])
-    return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0
-  }
-
-  private async applyRefreshedAuthorization(
-    pieces: string[],
-    newToken: string,
-  ): Promise<void> {
-    const newExpiresAt = this.tokenExpiresAt(newToken)
-    if (newExpiresAt <= Date.now()) {
+    if (this.tokenExpiresAt(newToken) <= Date.now()) {
       throw new Error(
         "139 Cloud PC refresh returned a token without a valid future expiry",
       )
     }
 
-    this.addition.authorization = CryptoJS.enc.Base64.stringify(
-      CryptoJS.enc.Utf8.parse(`${pieces[0]}:${this.account}:${newToken}`),
-    )
-    await this.onAuthorizationRefresh?.(this.addition.authorization)
+    await this.applyRefreshedAuthorization(pieces, newToken)
   }
 
+  /**
+   * 旧版刷新接口（对齐主项目 Go 驱动）：使用 XML 请求，不需要 user_domain_id。
+   * 响应里 `<token>` 与 `<accessToken>` 都可能是新 token，只接受过期时间比
+   * 旧 token 更晚的值，避免把原 token 或非 pipe 格式的字段写回 Authorization。
+   */
   private async refreshWithLegacyApi(
     token: string,
     currentExpiresAt: number,
@@ -566,7 +631,9 @@ export class Yun139ApiClient {
       readXmlTag(text, "token"),
       readXmlTag(text, "accessToken"),
     ]) {
-      if (this.tokenExpiresAt(candidate) > Math.max(currentExpiresAt, Date.now())) {
+      if (
+        this.tokenExpiresAt(candidate) > Math.max(currentExpiresAt, Date.now())
+      ) {
         return candidate
       }
     }
@@ -576,11 +643,44 @@ export class Yun139ApiClient {
     )
   }
 
-  async init(): Promise<void> {
-    if (!this.addition.authorization) {
-      throw new Error("139 Cloud Authorization is required")
+  /**
+   * 对齐主项目：Authorization 为空时用邮箱 Cookie / 用户名密码登录，并在登录
+   * 成功后保存 Authorization、user_domain_id 与更新后的 MailCookies。
+   */
+  private async ensureAuthorization(): Promise<void> {
+    const authorization = (this.addition.authorization || "").trim()
+    if (authorization) {
+      if (/^basic\s/i.test(authorization)) {
+        throw new Error("authorization should not include Basic prefix")
+      }
+      return
     }
 
+    try {
+      const result = await loginWithCredentials(this.addition)
+      this.addition.authorization = result.authorization
+      this.addition.user_domain_id = result.userDomainId
+      this.addition.mail_cookies = result.mailCookies
+      this.addition.sms_code = ""
+      this.account = result.account || this.account
+      await this.onLoginStateChange?.(result)
+    } catch (e) {
+      if (e instanceof Yun139SmsRequiredError) {
+        this.addition.mail_cookies = e.mailCookies
+        await this.onLoginStateChange?.({
+          authorization: "",
+          account: this.account,
+          userDomainId: (this.addition.user_domain_id || "").trim(),
+          mailCookies: e.mailCookies,
+          smsCode: (this.addition.sms_code || "").trim(),
+        })
+      }
+      throw e
+    }
+  }
+
+  async init(): Promise<void> {
+    await this.ensureAuthorization()
     await this.refreshAuthorizationIfNeeded()
 
     let routeError: unknown = null

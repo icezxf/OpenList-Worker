@@ -87,10 +87,18 @@ test("driver/list 包含 GitHub Releases 与 CNB Releases", async () => {
 
   const yun139 = body.data["139Yun"]
   assert.ok(yun139, "139Yun 必须出现在驱动列表中")
-  assert.ok(
-    yun139.additional.some((f: any) => f.name === "user_domain_id"),
-    "139Yun 缺少 user_domain_id 字段",
-  )
+  for (const field of [
+    "user_domain_id",
+    "username",
+    "password",
+    "sms_code",
+    "mail_cookies",
+  ]) {
+    assert.ok(
+      yun139.additional.some((f: any) => f.name === field),
+      `139Yun 缺少 ${field} 字段`,
+    )
+  }
 
   const mopan = body.data["MoPan"]
   assert.ok(mopan, "MoPan（中国移动云盘）必须出现在驱动列表中")
