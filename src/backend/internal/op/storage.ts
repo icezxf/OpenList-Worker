@@ -1528,7 +1528,7 @@ async function listItemsResolved(
           (s: any) => s.id === resolved.storage?.id,
         )
         if (st) {
-          st.status = e.message || String(e)
+          st.status = (e as any).statusHtml || e.message || String(e)
           await saveDb(db, requestContext?.env)
         }
       } catch (persistErr) {

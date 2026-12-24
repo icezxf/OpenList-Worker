@@ -35,8 +35,8 @@ test("Quark TV init returns QR code and persists query_token", async () => {
     await assert.rejects(
       () => driver.init(),
       (err: any) =>
-        /need verify/.test(err.message) &&
-        err.message.includes("data:image/jpeg;base64,QUJD"),
+        /扫码/.test(err.message) &&
+        String(err.statusHtml).includes("data:image/jpeg;base64,QUJD"),
     )
     assert.ok(urls.some((u) => u.includes("/oauth/authorize")))
     assert.equal(addition.query_token, "query-1")

@@ -333,7 +333,7 @@ adminRouter.post("/storage/create", async (c) => {
       await getDriver(newStorage.driver, newStorage)
       newStorage.status = "work"
     } catch (e: any) {
-      newStorage.status = e.message || String(e)
+      newStorage.status = (e as any).statusHtml || e.message || String(e)
       // If driver is completely unsupported, disable storage to avoid crashing path resolution
       if (String(e.message || e).includes("unsupported driver")) {
         newStorage.disabled = true
@@ -438,7 +438,7 @@ adminRouter.post("/storage/update", async (c) => {
         })
         updatedStorage.status = "work"
       } catch (e: any) {
-        updatedStorage.status = e.message || String(e)
+        updatedStorage.status = (e as any).statusHtml || e.message || String(e)
         if (String(e.message || e).includes("unsupported driver")) {
           updatedStorage.disabled = true
         }
@@ -490,7 +490,7 @@ adminRouter.post("/storage/enable", async (c) => {
         const db3 = await getDb(c.env)
         const st = db3.storages.find((x: any) => x.id === id)
         if (st && !st.disabled) {
-          st.status = e.message || String(e)
+          st.status = (e as any).statusHtml || e.message || String(e)
           await saveDb(db3, c.env)
         }
       }

@@ -98,17 +98,19 @@ export class ClientQuarkUcTv {
       if (!this.addition.query_token) {
         // 对齐 Go 原版：首次无凭证时获取二维码，并把 query_token 落库；
         // 用户扫码后再次保存/初始化，就能用 query_token 换 code -> refresh_token。
-        const { qrData, queryToken } = await this.getLoginCode()
-        await this.persist({ query_token: queryToken })
-        const img = qrData.startsWith("data:")
-          ? qrData
-          : `data:image/jpeg;base64,${qrData}`
-        throw new Error(
-          `need verify: \n<body><img src="${img}"/></body>`,
+        throw await this.makeQrPendingError(
+          "需要扫码登录：请关闭本窗口并刷新存储列表，在状态栏扫码；扫码成功后再次保存该存储",
         )
       }
-      const code = await this.getCode()
-      await this.exchangeToken(code, false)
+      try {
+        const code = await this.getCode()
+        await this.exchangeToken(code, false)
+      } catch (e: any) {
+        // 二维码过期或换取失败：清掉旧 query_token 并重新取一张二维码
+        throw await this.makeQrPendingError(
+          `扫码登录失败（${e?.message || e}），已生成新二维码：请关闭本窗口并刷新存储列表扫码；扫码成功后再次保存该存储`,
+        )
+      }
     }
 
     if (!this.accessToken) {
@@ -186,6 +188,19 @@ export class ClientQuarkUcTv {
       )
     }
     return data as T
+  }
+
+  /** 获取二维码并把 query_token 写回配置，返回用于状态栏展示的错误对象。 */
+  private async makeQrPendingError(message: string): Promise<Error> {
+    const { qrData, queryToken } = await this.getLoginCode()
+    await this.persist({ query_token: queryToken })
+    const img = qrData.startsWith("data:")
+      ? qrData
+      : `data:image/jpeg;base64,${qrData}`
+    const err: any = new Error(message)
+    // 状态栏按 HTML 渲染，弹窗按纯文本渲染，因此分别提供
+    err.statusHtml = `need verify: \n<body><img src="${img}"/></body>`
+    return err
   }
 
   private async getLoginCode(): Promise<{
