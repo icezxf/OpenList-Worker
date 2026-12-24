@@ -383,7 +383,32 @@ async function createDriver(
     normDriver === "uctv" ||
     normDriver === "quark_uc_tv"
   ) {
-    driver = new DriverQuarkUcTv(parseAddition(storageConfig))
+    const addition = parseAddition(storageConfig)
+    driver = new DriverQuarkUcTv(addition, async (changes) => {
+      try {
+        const db = await getDb()
+        const st = (db.storages || []).find(
+          (s: any) => s.id === storageConfig?.id,
+        )
+        if (!st) return
+        const stAddition =
+          typeof st.addition === "string"
+            ? JSON.parse(st.addition || "{}")
+            : st.addition || {}
+        Object.assign(stAddition, changes)
+        st.addition = JSON.stringify(stAddition)
+        // 与其它驱动一致：/admin/storage/update 会用提交前的 updatedStorage
+        // 覆盖 db，这里同步 in-flight 配置，避免刚写入的扫码状态被旧快照冲掉。
+        storageConfig.addition = JSON.stringify({
+          ...parseAddition(storageConfig),
+          ...changes,
+        })
+        if (deferredTokenPersistence.has(storageConfig)) return
+        await saveDb(db)
+      } catch (e) {
+        console.warn("[QuarkTV] failed to persist login state:", e)
+      }
+    })
     await driver.init?.()
   } else if (
     normDriver === "123open" ||

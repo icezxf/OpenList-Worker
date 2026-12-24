@@ -1121,8 +1121,15 @@ const driverConfigs: Record<string, any> = {
         name: "refresh_token",
         type: "text",
         default: "",
-        required: true,
-        help: "通过 extscreen 授权流程获取（http://api.extscreen.com/quarkdrive，UC 用 /ucdrive），必填",
+        required: false,
+        help: "可手填 refresh_token；留空保存后会返回二维码，用夸克/UC App 扫码后再次保存即可自动换取",
+      },
+      {
+        name: "query_token",
+        type: "string",
+        default: "",
+        required: false,
+        help: "扫码登录中间令牌，由驱动自动填写，无需手动修改",
       },
       {
         name: "device_id",

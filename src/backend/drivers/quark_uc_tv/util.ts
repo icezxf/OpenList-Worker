@@ -55,23 +55,65 @@ export class ClientQuarkUcTv {
   private addition: DriverQuarkUcTvAddition
   private accessToken = ""
   private deviceId: string
+  private deviceIdNeedsPersist = false
+  private onStateChanged?: (
+    changes: Partial<DriverQuarkUcTvAddition>,
+  ) => Promise<void>
 
-  constructor(addition: DriverQuarkUcTvAddition) {
+  constructor(
+    addition: DriverQuarkUcTvAddition,
+    onStateChanged?: (
+      changes: Partial<DriverQuarkUcTvAddition>,
+    ) => Promise<void>,
+  ) {
     this.addition = addition
+    this.onStateChanged = onStateChanged
     // UI 下拉传入的是 "Quark"/"UC"（首字母大写），协议端固定小写键
     const variantKey = (addition.variant || "quark").toLowerCase()
     this.conf =
       (variantKey === "uc" || variantKey === "quark" ? CONFS[variantKey] : null) ||
       CONFS.quark
-    this.deviceId = addition.device_id || md5(String(Date.now()))
-    this.addition.device_id = this.deviceId
+    const existingDeviceId = (addition.device_id || "").trim()
+    this.deviceId = existingDeviceId || md5(String(Date.now()))
+    if (!existingDeviceId) {
+      this.addition.device_id = this.deviceId
+      this.deviceIdNeedsPersist = true
+    }
+  }
+
+  private async persist(
+    changes: Partial<DriverQuarkUcTvAddition>,
+  ): Promise<void> {
+    Object.assign(this.addition, changes)
+    await this.onStateChanged?.(changes)
   }
 
   async init(): Promise<void> {
-    if (!this.addition.refresh_token) {
-      throw new Error("[QuarkTV] refresh_token is required")
+    if (this.deviceIdNeedsPersist) {
+      this.deviceIdNeedsPersist = false
+      await this.persist({ device_id: this.deviceId })
     }
-    await this.refreshToken()
+
+    if (!this.addition.refresh_token) {
+      if (!this.addition.query_token) {
+        // 对齐 Go 原版：首次无凭证时获取二维码，并把 query_token 落库；
+        // 用户扫码后再次保存/初始化，就能用 query_token 换 code -> refresh_token。
+        const { qrData, queryToken } = await this.getLoginCode()
+        await this.persist({ query_token: queryToken })
+        const img = qrData.startsWith("data:")
+          ? qrData
+          : `data:image/jpeg;base64,${qrData}`
+        throw new Error(
+          `need verify: \n<body><img src="${img}"/></body>`,
+        )
+      }
+      const code = await this.getCode()
+      await this.exchangeToken(code, false)
+    }
+
+    if (!this.accessToken) {
+      await this.refreshToken()
+    }
   }
 
   private async generateSign(
@@ -138,23 +180,56 @@ export class ClientQuarkUcTv {
       await this.refreshToken()
       return this.request<T>(pathname, method, extraQuery)
     }
-    if (data.status >= 400 || data.errno !== 0) {
-      throw new Error(`[QuarkTV] ${data.error_info || `errno ${data.errno}`}`)
+    if ((data.status ?? 0) >= 400 || (data.errno ?? 0) !== 0) {
+      throw new Error(
+        `[QuarkTV] ${data.error_info || `status ${data.status} errno ${data.errno}`}`,
+      )
     }
     return data as T
   }
 
-  private async refreshToken(): Promise<void> {
+  private async getLoginCode(): Promise<{
+    qrData: string
+    queryToken: string
+  }> {
+    const resp = await this.request<any>("/oauth/authorize", "GET", {
+      auth_type: "code",
+      client_id: this.conf.clientID,
+      scope: "netdisk",
+      qrcode: "1",
+      qr_width: "460",
+      qr_height: "460",
+    })
+    const qrData = String(resp?.qr_data || "").trim()
+    const queryToken = String(resp?.query_token || "").trim()
+    if (!qrData || !queryToken) {
+      throw new Error("[QuarkTV] failed to get login QR code")
+    }
+    return { qrData, queryToken }
+  }
+
+  private async getCode(): Promise<string> {
+    const resp = await this.request<any>("/oauth/code", "GET", {
+      client_id: this.conf.clientID,
+      scope: "netdisk",
+      query_token: (this.addition.query_token || "").trim(),
+    })
+    const code = String(resp?.code || "").trim()
+    if (!code) throw new Error("[QuarkTV] failed to get login code")
+    return code
+  }
+
+  private async exchangeToken(value: string, isRefresh: boolean): Promise<void> {
     const pathname = "/token"
     const { reqId } = await this.generateSign("POST", pathname)
     const body: Record<string, string> = {
       req_id: reqId,
       ...this.deviceQuery(),
     }
-    if (this.accessToken) {
-      body.refresh_token = this.addition.refresh_token
+    if (isRefresh) {
+      body.refresh_token = value
     } else {
-      body.refresh_token = this.addition.refresh_token
+      body.code = value
     }
     const resp = await fetch(`${this.conf.codeApi}${pathname}`, {
       method: "POST",
@@ -163,11 +238,21 @@ export class ClientQuarkUcTv {
     })
     const data: any = await resp.json().catch(() => ({}))
     if (data?.code !== 200)
-      throw new Error(`[QuarkTV] ${data?.message || "token refresh failed"}`)
+      throw new Error(`[QuarkTV] ${data?.message || "token request failed"}`)
     const d = data.data || {}
-    if (!d.access_token) throw new Error("[QuarkTV] refresh token empty")
+    if (!d.access_token) throw new Error("[QuarkTV] access token empty")
     this.accessToken = d.access_token
-    if (d.refresh_token) this.addition.refresh_token = d.refresh_token
+    if (d.refresh_token) {
+      await this.persist({ refresh_token: d.refresh_token, query_token: "" })
+    } else if (!isRefresh) {
+      throw new Error("[QuarkTV] refresh token empty")
+    }
+  }
+
+  private async refreshToken(): Promise<void> {
+    const refresh = (this.addition.refresh_token || "").trim()
+    if (!refresh) throw new Error("[QuarkTV] refresh_token is required")
+    await this.exchangeToken(refresh, true)
   }
 
   async getFiles(parentFid: string): Promise<QuarkTvFile[]> {
